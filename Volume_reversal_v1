@@ -1,0 +1,870 @@
+//+------------------------------------------------------------------+
+//|                                 VolumeReversalRobot.mq5          |
+//|                        Copyright 2023, MetaQuotes Software Corp. |
+//|                                             https://www.mql5.com |
+//+------------------------------------------------------------------+
+#property copyright "Copyright 2023, MetaQuotes Software Corp."
+#property link      "https://www.mql5.com"
+#property version   "1.00"
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+// Input parameters
+input double   LotSize = 0.1;           // Lot size for trading
+input int      StopLoss = 200;          // Stop loss in points
+input int      TakeProfit = 400;        // Take profit in points
+input int      MagicNumber = 12346;     // Magic number for orders
+input int      Slippage = 30;           // Slippage in points
+input string   OrderComment = "VolumeReversal"; // Order comment
+
+// Volume parameters
+input int      VolumeLookback = 20;     // Bars to calculate average volume
+input double   VolumeMultiplier = 3.0;  // Volume spike multiplier threshold
+input ENUM_APPLIED_VOLUME VolumeType = VOLUME_TICK; // Volume type: VOLUME_TICK or VOLUME_REAL
+
+// Trade management
+input bool     UseBreakeven = true;     // Enable breakeven function
+input int      BreakevenDistance = 50;  // Points profit to activate breakeven
+input int      BreakevenBuffer = 10;    // Points buffer above/below entry
+input bool     UseTrailingStop = true;  // Enable trailing stop function
+input int      TrailingStart = 100;     // Points profit to start trailing
+input int      TrailingStep = 50;       // Points step for trailing stop
+
+input group "<__Input Timeframe__";
+input ENUM_TIMEFRAMES InpTimeFrameHA = PERIOD_CURRENT; // Timeframe Heiken Ashi pt filtru
+input ENUM_TIMEFRAMES InpTimeFrameMA=PERIOD_CURRENT;
+input ENUM_TIMEFRAMES InpTimeFrameRSI_1=PERIOD_CURRENT;
+input ENUM_TIMEFRAMES InpTimeFrameRSI_2=PERIOD_CURRENT;
+input ENUM_TIMEFRAMES InpTimeFrameSTHOCHASTIC=PERIOD_CURRENT;
+//input ENUM_TIMEFRAMES InpTimeFrameSTHOCHASTIC_Exit=PERIOD_CURRENT;
+// Global variables
+double previousVolume = 0;
+bool tradeOpenedThisBar = false;
+datetime currentBarTime = 0;
+ENUM_ORDER_TYPE_FILLING fillingMode = ORDER_FILLING_FOK;
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+// Check if trading is allowed
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
+     {
+      Alert("Trading is not allowed! Please check your trading permissions.");
+      return(INIT_FAILED);
+     }
+
+// Detect filling mode based on symbol properties
+   fillingMode = GetFillingMode();
+   Print("Detected filling mode: ", EnumToString(fillingMode));
+
+   Print("Volume Reversal Robot initialized successfully");
+   Print("Symbol: ", _Symbol, ", Volume Type: ", EnumToString(VolumeType));
+   return(INIT_SUCCEEDED);
+  }
+
+//+------------------------------------------------------------------+
+//| Get proper filling mode for the symbol                           |
+//+------------------------------------------------------------------+
+ENUM_ORDER_TYPE_FILLING GetFillingMode()
+  {
+// Get symbol trade execution mode
+   ENUM_SYMBOL_TRADE_EXECUTION execMode = (ENUM_SYMBOL_TRADE_EXECUTION)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_EXEMODE);
+
+// Get order modes supported by the symbol
+   int fillingModeFlags = (int)SymbolInfoInteger(_Symbol, SYMBOL_FILLING_MODE);
+
+   Print("Symbol execution mode: ", EnumToString(execMode));
+   Print("Supported filling modes: ", fillingModeFlags);
+
+// Check which filling modes are supported
+   if((fillingModeFlags & SYMBOL_FILLING_FOK) != 0)
+     {
+      Print("Using FOK (Fill or Kill) filling mode");
+      return ORDER_FILLING_FOK;
+     }
+   else
+      if((fillingModeFlags & SYMBOL_FILLING_IOC) != 0)
+        {
+         Print("Using IOC (Immediate or Cancel) filling mode");
+         return ORDER_FILLING_IOC;
+        }
+      else
+         if((fillingModeFlags & SYMBOL_FILLING_MODE) != 0)
+           {
+            Print("Using RETURN filling mode");
+            return ORDER_FILLING_RETURN;
+           }
+
+// Default to FOK if nothing else is detected
+   Print("Using default FOK filling mode");
+   return ORDER_FILLING_FOK;
+  }
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+  {
+   Print("Expert Advisor deinitialized");
+  }
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+  {
+// Check for new bar
+   if(currentBarTime != iTime(_Symbol, PERIOD_CURRENT, 0))
+     {
+      currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
+      tradeOpenedThisBar = false;
+     }
+
+// Check volume spike and trade conditions
+   CheckVolumeSpike();
+
+// Manage open positions
+   ManageOpenPositions();
+
+   Close_Position_MA();
+  }
+
+//+------------------------------------------------------------------+
+//| Check for volume spike and open reversal trade                   |
+//+------------------------------------------------------------------+
+void CheckVolumeSpike()
+  {
+// Don't open multiple trades on the same bar
+   if(tradeOpenedThisBar)
+      return;
+
+// Get current volume and calculate average
+   double currentVolume = GetCurrentVolume();
+   double avgVolume = CalculateAverageVolume(VolumeLookback);
+
+   if(avgVolume <= 0 || currentVolume <= 0)
+      return;
+
+// Calculate volume ratio
+   double volumeRatio = currentVolume / avgVolume;
+
+// Check for volume spike
+   if(volumeRatio >= VolumeMultiplier)
+     {
+      // Determine market direction and open reverse trade
+      OpenReversalTrade(currentVolume, avgVolume, volumeRatio);
+      tradeOpenedThisBar = true;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Get current volume                                               |
+//+------------------------------------------------------------------+
+double GetCurrentVolume()
+  {
+   double volume = 0;
+
+   if(VolumeType == VOLUME_TICK)
+     {
+      volume = (double)iTickVolume(_Symbol, PERIOD_CURRENT, 0);
+     }
+   else
+      if(VolumeType == VOLUME_REAL)
+        {
+         volume = (double)iRealVolume(_Symbol, PERIOD_CURRENT, 0);
+        }
+
+   return volume;
+  }
+
+//+------------------------------------------------------------------+
+//| Calculate average volume                                         |
+//+------------------------------------------------------------------+
+double CalculateAverageVolume(int periods)
+  {
+   double totalVolume = 0;
+   int count = 0;
+
+   for(int i = 1; i <= periods; i++)
+     {
+      double volume = 0;
+
+      if(VolumeType == VOLUME_TICK)
+        {
+         volume = (double)iTickVolume(_Symbol, PERIOD_CURRENT, i);
+        }
+      else
+         if(VolumeType == VOLUME_REAL)
+           {
+            volume = (double)iRealVolume(_Symbol, PERIOD_CURRENT, i);
+           }
+
+      if(volume > 0)
+        {
+         totalVolume += volume;
+         count++;
+        }
+     }
+
+   return count > 0 ? totalVolume / count : 0;
+  }
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+bool HasOpenPositionByMagic_Buy(int magic)
+  {
+   for(int i = 0; i < PositionsTotal(); i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0)
+        {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
+           {
+            if(PositionSelectByTicket(ticket))
+              {
+               if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+                 {
+                  Print("Found BUY position - Ticket: ", ticket);
+                  return true;
+                 }
+              }
+           }
+        }
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+bool HasOpenPositionByMagic_Sell(int magic)
+  {
+   for(int i = 0; i < PositionsTotal(); i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0)
+        {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
+           {
+            if(PositionSelectByTicket(ticket))
+              {
+               if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
+                 {
+                  Print("Found SELL position - Ticket: ", ticket);
+                  return true;
+                 }
+              }
+
+           }
+        }
+     }
+   return false;
+  }
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+void Close_Position_MA()
+  {
+// Get MA value
+   int maHandle = iMA(_Symbol, InpTimeFrameMA, 45, 0, MODE_EMA, PRICE_CLOSE);
+   double fastMA[];
+   ArraySetAsSeries(fastMA, true);
+
+   if(CopyBuffer(maHandle, 0, 0, 1, fastMA) <= 0)
+     {
+      Print("Error copying MA data");
+      IndicatorRelease(maHandle);
+      return;
+     }
+
+   double currentMA = fastMA[0];
+
+// Get current price
+   MqlTick latest_price;
+   if(!SymbolInfoTick(_Symbol, latest_price))
+     {
+      IndicatorRelease(maHandle);
+      return;
+     }
+
+   double currentBid = latest_price.bid;
+   double currentAsk = latest_price.ask;
+
+// Check if there are active BUY positions before applying close condition
+   if(HasOpenPositionByMagic_Buy(MagicNumber) && currentBid > currentMA)
+     {
+      CloseAllPositionsByMagic_Buy(MagicNumber);
+     }
+
+// Check if there are active SELL positions before applying close condition
+   if(HasOpenPositionByMagic_Sell(MagicNumber) && currentAsk < currentMA)
+     {
+      CloseAllPositionsByMagic_Sell(MagicNumber);
+     }
+
+   IndicatorRelease(maHandle);
+  }
+// ===== Helper: ultimele 2 HA închise au aceeași direcție? =====
+// wantBuy = true  → ambele bullish (HA Close > HA Open)
+// wantBuy = false → ambele bearish (HA Close < HA Open)
+bool HA_2ClosedSameDir(bool wantBuy)
+  {
+   static int haHandle = INVALID_HANDLE;
+   static ENUM_TIMEFRAMES cachedTF = (ENUM_TIMEFRAMES)-1;
+
+   if(haHandle == INVALID_HANDLE || cachedTF != InpTimeFrameHA)
+     {
+      // unele terminale folosesc "Heiken Ashi", altele "Heiken_Ashi"
+      haHandle = iCustom(_Symbol, InpTimeFrameHA, "Examples//Heiken_Ashi");
+      if(haHandle == INVALID_HANDLE)
+         haHandle = iCustom(_Symbol, InpTimeFrameHA, "Examples//Heiken Ashi");
+
+      cachedTF = InpTimeFrameHA;
+      if(haHandle == INVALID_HANDLE)
+        {
+         Print("❌ Heiken Ashi handle invalid");
+         return false;
+        }
+     }
+
+// verificăm **trei lumânări ÎNCHISE**: shift=1, shift=2, shift=3
+// pentru a detecta schimbarea trendului
+   const int need = 3, startShift = 1;
+   double haOpen[], haClose[];
+   ArraySetAsSeries(haOpen,  true);
+   ArraySetAsSeries(haClose, true);
+
+   int co = CopyBuffer(haHandle, 0, startShift, need, haOpen);   // HA Open
+   int cc = CopyBuffer(haHandle, 3, startShift, need, haClose);  // HA Close
+   if(co < need || cc < need)
+      return false;
+
+// Verificăm schimbarea trendului:
+// Pentru cumpărare (wantBuy): anterior bearish, acum 2 lumânări bullish
+// Pentru vânzare (!wantBuy): anterior bullish, acum 2 lumânări bearish
+
+   if(wantBuy)
+     {
+      // Lumânarea 3 (cea mai veche) trebuie să fie bearish (Close < Open)
+      // Lumânările 2 și 1 (cele mai recente) trebuie să fie bullish (Close > Open)
+      return (haClose[0] > haOpen[0]);    // A doua lumânare bullish (confirmare)
+     }
+   else
+     {
+      // Lumânarea 3 (cea mai veche) trebuie să fie bullish (Close > Open)
+      // Lumânările 2 și 1 (cele mai recente) trebuie să fie bearish (Close < Open)
+      return (haClose[0] < haOpen[0]);    // A doua lumânare bearish (confirmare)
+     }
+  }
+//+------------------------------------------------------------------+
+//| Open reversal trade based on volume spike                        |
+//+------------------------------------------------------------------+
+void OpenReversalTrade(double currentVolume, double avgVolume, double volumeRatio)
+  {
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double spread = (ask - bid) / _Point;
+
+   double fastMA = iMA(_Symbol, InpTimeFrameMA, 45, 0, MODE_EMA, PRICE_CLOSE);
+   double slowMA = iMA(_Symbol, InpTimeFrameMA,200, 0, MODE_SMA, PRICE_CLOSE);
+
+   int rsi_1=iRSI(_Symbol,InpTimeFrameRSI_1,14,PRICE_CLOSE);
+   int rsi_2=iRSI(_Symbol,InpTimeFrameRSI_2,14,PRICE_CLOSE);
+
+   double rsiValues_1[];
+   ArraySetAsSeries(rsiValues_1,true);
+   CopyBuffer(rsi_1,0,0,3,rsiValues_1);
+   double currentRSI_1=rsiValues_1[0];
+
+   double rsiValues_2[];
+   ArraySetAsSeries(rsiValues_2,true);
+   CopyBuffer(rsi_2,0,0,3,rsiValues_2);
+   double currentRSI_2=rsiValues_2[0];
+
+   int stochasticHandle=iStochastic(_Symbol, InpTimeFrameSTHOCHASTIC,5,3,3,MODE_SMA,0);
+   double mainBuffer[], signalBuffer[];
+   ArraySetAsSeries(mainBuffer,true);
+   ArraySetAsSeries(signalBuffer,true);
+   CopyBuffer(stochasticHandle,0,0,1,mainBuffer);   // %K
+   CopyBuffer(stochasticHandle,1,0,1,signalBuffer); // %D
+   bool isSTOBuy  = (mainBuffer[0] < 20 && signalBuffer[0] < 20);
+   bool isSTOSell = (mainBuffer[0] > 80 && signalBuffer[0] > 80);
+
+   bool isUptrend   = fastMA > slowMA;
+   bool isDowntrend = fastMA < slowMA;
+
+   bool isRsiBuy_1  = currentRSI_1 < 30;
+   bool isRsiSell_1 = currentRSI_1 > 70;
+   bool isRsiBuy_2  = currentRSI_2 < 30;
+   bool isRsiSell_2 = currentRSI_2 > 70;
+
+// —— Filtru HA: ultimele 2 candele închise de aceeași culoare ——
+   bool haBuy2  = HA_2ClosedSameDir(true);
+   bool haSell2 = HA_2ClosedSameDir(false);
+
+   /* Print("Vol Spike: Cur=", currentVolume, ", Avg=", avgVolume, ", Ratio=", volumeRatio,
+          ", Trend=", (isUptrend?"UP":(isDowntrend?"DOWN":"SIDEWAYS")),
+          ", HA2(B/S)=", (string)haBuy2, "/", (string)haSell2);
+   */
+   string trend = "SIDEWAYS";
+   if(isUptrend)
+      trend = "UP";
+   else
+      if(isDowntrend)
+         trend = "DOWN";
+
+   string haStatus = "NEUTRAL";
+   if(haBuy2 && !haSell2)
+      haStatus = "BUY SIGNAL";
+   else
+      if(!haBuy2 && haSell2)
+         haStatus = "SELL SIGNAL";
+      else
+         if(haBuy2 && haSell2)
+            haStatus = "CONFLICT";
+
+   string volumeAlert = volumeRatio >= 2.0 ? "⚡ VOLUME SPIKE!" : "Normal";
+
+
+   string panelText =
+      "=== VOLUME SPIKE MONITOR ===\n" +
+      "Current Volume: " + DoubleToString(currentVolume, 2) + "\n" +
+      "Average Volume: " + DoubleToString(avgVolume, 2) + "\n" +
+      "Volume Ratio: " + DoubleToString(volumeRatio, 2) + "x " + volumeAlert + "\n" +
+      "Market Trend: " + trend + "\n" +
+      "Heiken Ashi Signal: " + haStatus + "\n" +
+      "HA Details: Buy=" + (haBuy2 ? "YES" : "NO") + " | Sell=" + (haSell2 ? "YES" : "NO") + "\n" +
+      "=== " + TimeToString(TimeCurrent(), TIME_DATE|TIME_MINUTES) + " ===";
+
+   Comment(panelText);
+   Print("habuy2:",haBuy2,"  hasell2:",haSell2);
+   if(PositionsTotal()==0)
+     {
+      if(isUptrend && isSTOSell && isRsiSell_1 && isRsiSell_2 && haSell2)
+        {
+         OpenSellOrder(bid, currentVolume, volumeRatio);
+        }
+      else
+         if(isDowntrend && isSTOBuy && isRsiBuy_1 && isRsiBuy_2 && haBuy2)
+           {
+            OpenBuyOrder(ask, currentVolume, volumeRatio);
+           }
+         else
+           {
+            if(IsBullishBar() && isSTOSell && isRsiSell_1 && isRsiSell_2 && haSell2)
+               OpenSellOrder(bid, currentVolume, volumeRatio);
+            else
+               if(IsBearishBar() && isSTOBuy && isRsiBuy_1 && isRsiBuy_2 && haBuy2)
+                  OpenBuyOrder(ask, currentVolume, volumeRatio);
+           }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Check if current bar is bullish                                  |
+//+------------------------------------------------------------------+
+bool IsBullishBar()
+  {
+   MqlRates rates[];
+   if(CopyRates(_Symbol, PERIOD_CURRENT, 0, 1, rates) == 1)
+     {
+      return rates[0].close > rates[0].open;
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Check if current bar is bearish                                  |
+//+------------------------------------------------------------------+
+bool IsBearishBar()
+  {
+   MqlRates rates[];
+   if(CopyRates(_Symbol, PERIOD_CURRENT, 0, 1, rates) == 1)
+     {
+      return rates[0].close < rates[0].open;
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Open buy order (reversal from downtrend)                         |
+//+------------------------------------------------------------------+
+void OpenBuyOrder(double price, double volume, double volumeRatio)
+  {
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+
+   double sl = price - (StopLoss * _Point);
+   double tp = price + (TakeProfit * _Point);
+
+// Normalize prices
+   price = NormalizeDouble(price, _Digits);
+   sl = NormalizeDouble(sl, _Digits);
+   tp = NormalizeDouble(tp, _Digits);
+
+   request.action = TRADE_ACTION_DEAL;
+   request.symbol = _Symbol;
+   request.volume = LotSize;
+   request.type = ORDER_TYPE_BUY;
+   request.price = price;
+   request.sl = 0;//sl
+   request.tp = 0;//tp
+   request.magic = MagicNumber;
+   request.comment = StringFormat("VolumeRev Buy: Vol=%.0f, Ratio=%.1f", volume, volumeRatio);
+   request.deviation = Slippage;
+   request.type_filling = fillingMode; // Use detected filling mode
+
+   ResetLastError();
+   if(OrderSend(request, result))
+     {
+      if(result.retcode == TRADE_RETCODE_DONE)
+        {
+         Print("BUY order opened successfully. Ticket: ", result.order,
+               ", Price: ", price, ", Volume: ", volume, ", Ratio: ", volumeRatio);
+        }
+      else
+        {
+         Print("BUY order failed. Retcode: ", result.retcode, ", Comment: ", result.comment);
+        }
+     }
+   else
+     {
+      Print("Error opening BUY order: ", GetLastError());
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Open sell order (reversal from uptrend)                          |
+//+------------------------------------------------------------------+
+void OpenSellOrder(double price, double volume, double volumeRatio)
+  {
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+
+   double sl = price + (StopLoss * _Point);
+   double tp = price - (TakeProfit * _Point);
+
+// Normalize prices
+   price = NormalizeDouble(price, _Digits);
+   sl = NormalizeDouble(sl, _Digits);
+   tp = NormalizeDouble(tp, _Digits);
+
+   request.action = TRADE_ACTION_DEAL;
+   request.symbol = _Symbol;
+   request.volume = LotSize;
+   request.type = ORDER_TYPE_SELL;
+   request.price = price;
+   request.sl = 0;//sl
+   request.tp = 0;//tp
+   request.magic = MagicNumber;
+   request.comment = StringFormat("VolumeRev Sell: Vol=%.0f, Ratio=%.1f", volume, volumeRatio);
+   request.deviation = Slippage;
+   request.type_filling = fillingMode; // Use detected filling mode
+
+   ResetLastError();
+   if(OrderSend(request, result))
+     {
+      if(result.retcode == TRADE_RETCODE_DONE)
+        {
+         Print("SELL order opened successfully. Ticket: ", result.order,
+               ", Price: ", price, ", Volume: ", volume, ", Ratio: ", volumeRatio);
+        }
+      else
+        {
+         Print("SELL order failed. Retcode: ", result.retcode, ", Comment: ", result.comment);
+        }
+     }
+   else
+     {
+      Print("Error opening SELL order: ", GetLastError());
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Manage open positions with breakeven and trailing stop           |
+//+------------------------------------------------------------------+
+void ManageOpenPositions()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0 && PositionSelectByTicket(ticket))
+        {
+         if(PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+           {
+            string symbol = PositionGetString(POSITION_SYMBOL);
+            double entryPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+            double currentPrice = 0;
+            double currentSL = PositionGetDouble(POSITION_SL);
+            long type = PositionGetInteger(POSITION_TYPE);
+
+            if(type == POSITION_TYPE_BUY)
+              {
+               currentPrice = SymbolInfoDouble(symbol, SYMBOL_BID);
+              }
+            else
+               if(type == POSITION_TYPE_SELL)
+                 {
+                  currentPrice = SymbolInfoDouble(symbol, SYMBOL_ASK);
+                 }
+
+            double profitPoints = MathAbs((currentPrice - entryPrice) / _Point);
+
+            // Apply breakeven logic
+            if(UseBreakeven && ShouldMoveToBreakeven(type, profitPoints, currentSL, entryPrice))
+              {
+               MoveToBreakeven(ticket, symbol, type, entryPrice);
+              }
+
+            // Apply trailing stop logic
+            if(UseTrailingStop && ShouldTrailStop(type, profitPoints, currentSL, entryPrice, currentPrice))
+              {
+               TrailStop(ticket, symbol, type, currentPrice, currentSL);
+              }
+           }
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+void CloseAllPositionsByMagic_Buy(int magicNumber)
+  {
+// Obținem numărul total de poziții deschise
+   int totalPositions = PositionsTotal();
+
+// Parcurgem toate pozițiile de la sfârșit spre început
+   for(int i = totalPositions - 1; i >= 0; i--)
+     {
+      // Selectăm poziția curentă
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket > 0)
+        {
+         // Obținem detaliile poziției
+         PositionSelectByTicket(ticket);
+
+         // Verificăm magic number
+         long posMagic = PositionGetInteger(POSITION_MAGIC);
+         long posType=PositionGetInteger(POSITION_TYPE);
+         if(posType==POSITION_TYPE_BUY)
+           {
+            if(posMagic == magicNumber)
+              {
+               trade.PositionClose(ticket);
+
+               // Mică pauză pentru a evita flood-ul serverului
+               Sleep(100);
+              }
+           }
+
+        }
+     }
+
+   Print("Toate pozițiile cu magic number ", magicNumber, " au fost închise");
+  }
+//+------------------------------------------------------------------+
+//|                                                                  |
+//+------------------------------------------------------------------+
+void CloseAllPositionsByMagic_Sell(int magicNumber)
+  {
+// Obținem numărul total de poziții deschise
+   int totalPositions = PositionsTotal();
+
+// Parcurgem toate pozițiile de la sfârșit spre început
+   for(int i = totalPositions - 1; i >= 0; i--)
+     {
+      // Selectăm poziția curentă
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket > 0)
+        {
+         // Obținem detaliile poziției
+         PositionSelectByTicket(ticket);
+
+         // Verificăm magic number
+         long posMagic = PositionGetInteger(POSITION_MAGIC);
+         long posType=PositionGetInteger(POSITION_TYPE);
+         if(posType==POSITION_TYPE_SELL)
+           {
+            if(posMagic == magicNumber)
+              {
+               trade.PositionClose(ticket);
+
+               // Mică pauză pentru a evita flood-ul serverului
+               Sleep(100);
+              }
+           }
+
+        }
+     }
+
+   Print("Toate pozițiile cu magic number ", magicNumber, " au fost închise");
+  }
+//+------------------------------------------------------------------+
+//| Check if position should move to breakeven                       |
+//+------------------------------------------------------------------+
+bool ShouldMoveToBreakeven(long type, double profitPoints, double currentSL, double entryPrice)
+  {
+   if(profitPoints < BreakevenDistance)
+      return false;
+
+   if(type == POSITION_TYPE_BUY)
+     {
+      return currentSL < entryPrice + (BreakevenBuffer * _Point);
+     }
+   else
+      if(type == POSITION_TYPE_SELL)
+        {
+         return currentSL > entryPrice - (BreakevenBuffer * _Point);
+        }
+
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Move position to breakeven                                       |
+//+------------------------------------------------------------------+
+void MoveToBreakeven(ulong ticket, string symbol, long type, double entryPrice)
+  {
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+
+   double newSL = 0;
+
+   if(type == POSITION_TYPE_BUY)
+     {
+      newSL = entryPrice + (BreakevenBuffer * _Point);
+     }
+   else
+      if(type == POSITION_TYPE_SELL)
+        {
+         newSL = entryPrice - (BreakevenBuffer * _Point);
+        }
+
+   newSL = NormalizeDouble(newSL, _Digits);
+
+   request.action = TRADE_ACTION_SLTP;
+   request.position = ticket;
+   request.symbol = symbol;
+   request.sl = newSL;
+   request.magic = MagicNumber;
+   request.tp = PositionGetDouble(POSITION_TP);
+   request.type_filling = fillingMode; // Use detected filling mode
+
+   ResetLastError();
+   if(OrderSend(request, result))
+     {
+      if(result.retcode == TRADE_RETCODE_DONE)
+        {
+         Print("Moved position ", ticket, " to breakeven. New SL: ", newSL);
+        }
+      else
+        {
+         Print("Failed to move to breakeven. Retcode: ", result.retcode, ", Comment: ", result.comment);
+        }
+     }
+   else
+     {
+      Print("Error moving to breakeven: ", GetLastError());
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Check if trailing stop should be applied                         |
+//+------------------------------------------------------------------+
+bool ShouldTrailStop(long type, double profitPoints, double currentSL, double entryPrice, double currentPrice)
+  {
+   if(profitPoints < TrailingStart)
+      return false;
+
+   double desiredStop = 0;
+
+   if(type == POSITION_TYPE_BUY)
+     {
+      desiredStop = currentPrice - (TrailingStart * _Point);
+      return desiredStop > currentSL + (TrailingStep * _Point);
+     }
+   else
+      if(type == POSITION_TYPE_SELL)
+        {
+         desiredStop = currentPrice + (TrailingStart * _Point);
+         return desiredStop < currentSL - (TrailingStep * _Point);
+        }
+
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Apply trailing stop                                              |
+//+------------------------------------------------------------------+
+void TrailStop(ulong ticket, string symbol, long type, double currentPrice, double currentSL)
+  {
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+
+   double newSL = 0;
+
+   if(type == POSITION_TYPE_BUY)
+     {
+      newSL = currentPrice - (TrailingStart * _Point);
+      if(newSL <= currentSL)
+         return;
+     }
+   else
+      if(type == POSITION_TYPE_SELL)
+        {
+         newSL = currentPrice + (TrailingStart * _Point);
+         if(newSL >= currentSL)
+            return;
+        }
+
+   newSL = NormalizeDouble(newSL, _Digits);
+
+   request.action = TRADE_ACTION_SLTP;
+   request.position = ticket;
+   request.symbol = symbol;
+   request.sl = newSL;
+   request.magic = MagicNumber;
+   request.tp = PositionGetDouble(POSITION_TP);
+   request.type_filling = fillingMode; // Use detected filling mode
+
+   ResetLastError();
+   if(OrderSend(request, result))
+     {
+      if(result.retcode == TRADE_RETCODE_DONE)
+        {
+         Print("Trailed stop for position ", ticket, ". New SL: ", newSL);
+        }
+      else
+        {
+         Print("Failed to trail stop. Retcode: ", result.retcode, ", Comment: ", result.comment);
+        }
+     }
+   else
+     {
+      Print("Error trailing stop: ", GetLastError());
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Trade function                                                   |
+//+------------------------------------------------------------------+
+void OnTrade()
+  {
+   Print("Trade event occurred");
+  }
+
+//+------------------------------------------------------------------+
+//| TradeTransaction function                                        |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction& trans,
+                        const MqlTradeRequest& request,
+                        const MqlTradeResult& result)
+  {
+// Handle trade transactions if needed
+  }
+//+------------------------------------------------------------------+
